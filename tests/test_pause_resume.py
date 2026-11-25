@@ -1,13 +1,27 @@
 """Pause boundaries and worker ordering, without a microphone, GPU or typed output."""
 import asyncio
+import sys
 import threading
 import unittest
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
-import hands_free
+# Importing sounddevice initializes PortAudio, which can require a running sound
+# server even when no microphone is opened. These tests must never touch it.
+_sounddevice = ModuleType("sounddevice")
+_sounddevice.InputStream = Mock(side_effect=AssertionError("Tests must not open a microphone"))
+_previous_sounddevice = sys.modules.get("sounddevice")
+sys.modules["sounddevice"] = _sounddevice
+try:
+    import hands_free
+    from audio_capture import AudioCapture
+finally:
+    if _previous_sounddevice is None:
+        sys.modules.pop("sounddevice", None)
+    else:
+        sys.modules["sounddevice"] = _previous_sounddevice
+
 import tray_icon
-from audio_capture import AudioCapture
 from tray_icon import TrayStatus
 
 

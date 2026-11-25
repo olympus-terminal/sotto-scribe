@@ -51,8 +51,8 @@ jobs:
       - name: Install desktop test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libportaudio2 xvfb xauth
-          python3 -m pip install numpy sounddevice Pillow pystray pynput faster-whisper
+          sudo apt-get install -y xvfb xauth
+          python3 -m pip install numpy Pillow pystray pynput faster-whisper
 
       - name: Test pause/resume without audio capture or model downloads
         run: xvfb-run -a python3 -m unittest discover -s tests -p 'test_pause_resume.py' -v
