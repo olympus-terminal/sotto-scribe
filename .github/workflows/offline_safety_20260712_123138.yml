@@ -34,4 +34,25 @@ jobs:
           python3 transcriber.py --help >/dev/null
 
       - name: Run offline fail-closed suite
-        run: python3 tests/test_transcriber_fail_closed_20260712_095419.py -v
+        run: |
+          python3 tests/test_transcriber_fail_closed_20260712_095419.py -v
+          python3 -m unittest discover -s tests -p 'test_launcher.py' -v
+
+  pause-resume-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      HF_HUB_OFFLINE: "1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Install desktop test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libportaudio2 xvfb xauth
+          python3 -m pip install numpy sounddevice Pillow pystray pynput faster-whisper
+
+      - name: Test pause/resume without audio capture or model downloads
+        run: xvfb-run -a python3 -m unittest discover -s tests -p 'test_pause_resume.py' -v

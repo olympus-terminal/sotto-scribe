@@ -8,10 +8,7 @@ import shutil
 from typing import Optional
 from enum import Enum
 
-# Never send keystrokes to these windows (X11 WM_CLASS, lowercase): in a media
-# player every letter is a shortcut (space/p/. pause, s screenshot, m mute,
-# f fullscreen), so dictation typed into a focused mpv "froze" the video
-# (2026-10-31). Text meant for them goes to the clipboard instead.
+# Avoid keystrokes in media players, where dictated text can trigger shortcuts.
 # Override with DICTATION_NO_TYPE_CLASSES="mpv,vlc,..." ("" disables).
 NO_TYPE_CLASSES = {
     c.strip().lower()
@@ -21,10 +18,8 @@ NO_TYPE_CLASSES = {
     if c.strip()
 }
 
-# Type ONLY into terminal windows (user, 2026-11-01: "we only want to dictate into the
-# terminal", Claude Code / agent TUIs included). Anything typed elsewhere is dropped
-# (printed in the dictation console only), so noise hallucinations like "Thank you."
-# cannot land in a browser or editor. Override with DICTATION_TYPE_ONLY_CLASSES="a,b"
+# Type only into terminal windows by default, including agent TUIs. Other windows
+# receive no typed output. Override with DICTATION_TYPE_ONLY_CLASSES="a,b"
 # ("" types into every window except NO_TYPE_CLASSES, the old behaviour).
 TYPE_ONLY_CLASSES = {
     c.strip().lower()
@@ -38,12 +33,10 @@ TYPE_ONLY_CLASSES = {
 }
 
 
-# Plain-text filter (user, 2026-11-01: "it should not make special characters ... like curly
-# brackets or quotation marks"; "maybe m-dashes are okay"). Typed text keeps only letters,
-# digits, spaces and . , ? plus dashes, typed as plain " - ".
+# Plain-text output keeps letters, digits, spaces and . , ? plus spaced dashes.
 # Apostrophes survive only inside words (don't, user's), hyphens only between letters/digits
-# (re-run, large-v3). Non-ASCII is never typed: xdotool types such characters by remapping a
-# spare key on the fly, and terminals sometimes read the wrong key (stray "}" after words).
+# (re-run, large-v3). Non-ASCII is never typed. Stray "}" after words is NOT caused by the text:
+# see _first_layout_keys.
 _CHAR_MAP = {
     "\u2018": "'", "\u2019": "'", "\u02bc": "'", "`": "'",
     "\u2026": "...", "\u2014": " \x03 ", "\u2013": " \x03 ",
@@ -71,6 +64,7 @@ def plain_text(text: str) -> str:
     if not text:
         return text
     lead = " " if text[:1].isspace() else ""
+    trail = " " if text[-1:].isspace() else ""
     t = text.replace("--", "\u2014")
     t = "".join(_CHAR_MAP.get(c, c) for c in t)
     t = "".join(_to_ascii(c) for c in t)                  # cafe for café, space for unknown symbols
@@ -90,7 +84,45 @@ def plain_text(text: str) -> str:
     t = re.sub(r"^[\s\x03.,?]+|[\s\x03]+$", "", t)       # no leading dash/punct, no trailing dash
     t = re.sub(r",?\s*\x03\s*,?", " \x03 ", t)
     t = re.sub(r"\s+", " ", t).strip().replace("\x03", "-")
-    return lead + t if t else ""
+    return lead + t + trail if t else ""
+
+
+# ms between keys for xdotool key, whose own default of 12 made typing twice as slow as
+# xdotool type (13 vs 6.4 ms per character). 4 gives 4.6 ms per character.
+KEY_DELAY_MS = 4
+
+# Keysym names for the punctuation plain_text() can emit (letters and digits name themselves).
+_KEYSYM_CHARS = {
+    "space": " ", "comma": ",", "period": ".", "question": "?", "minus": "-",
+    "apostrophe": "'", "colon": ":", "slash": "/",
+}
+
+
+def _first_layout_keys() -> dict:
+    """Map each typeable character to an xdotool key token in the FIRST keyboard layout.
+
+    With several layouts, `xdotool type` can choose a key from another layout
+    and produce the wrong punctuation. Explicit keycodes use the first layout.
+    """
+    keys = {"\n": "Return", "\t": "Tab"}
+    try:
+        table = subprocess.run(
+            ["xmodmap", "-pke"], capture_output=True, text=True, timeout=2,
+        ).stdout
+    except Exception:
+        return {}
+    for line in table.splitlines():
+        # keycode  59 = comma less comma semicolon ...   (first two names: first layout, plain and Shift)
+        parts = line.split()
+        if len(parts) < 4 or parts[0] != "keycode":
+            continue
+        for name, prefix in zip(parts[3:5], ("", "shift+")):
+            char = _KEYSYM_CHARS.get(name)
+            if char is None and len(name) == 1 and name.isascii() and name.isalnum():
+                char = name
+            if char is not None:
+                keys.setdefault(char, prefix + parts[1])
+    return keys
 
 
 class OutputMode(Enum):
@@ -171,14 +203,22 @@ class TextOutput:
             return True
 
         try:
-            cmd = ["xdotool", "type", "--clearmodifiers"]
+            keys = _first_layout_keys()
+            tokens = [keys.get(c) for c in text]
+            if all(tokens):
+                cmd = ["xdotool", "key", "--clearmodifiers"]
+                cmd.extend(["--delay", str(self.typing_delay_ms or KEY_DELAY_MS)])
+            else:
+                # First layout lacks a character (not Latin, or xmodmap failed).
+                missing = sorted({c for c, t in zip(text, tokens) if not t})
+                print(f" [no first-layout key for {missing}: using xdotool type]", end="")
+                cmd = ["xdotool", "type", "--clearmodifiers"]
+                if self.typing_delay_ms > 0:
+                    cmd.extend(["--delay", str(self.typing_delay_ms)])
 
-            if self.typing_delay_ms > 0:
-                cmd.extend(["--delay", str(self.typing_delay_ms)])
+            cmd.extend(tokens if all(tokens) else [text])
 
-            cmd.append(text)
-
-            subprocess.run(cmd, check=True, timeout=10)
+            subprocess.run(cmd, check=True, timeout=max(10, len(text) * 0.1))
             return True
         except subprocess.TimeoutExpired:
             print("xdotool timed out")

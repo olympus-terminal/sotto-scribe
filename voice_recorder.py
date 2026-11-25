@@ -16,7 +16,7 @@ from pathlib import Path
 DEFAULT_SAMPLE_RATE = 48000
 DEFAULT_CHANNELS = 1  # Mono for TTS
 DEFAULT_FORMAT = "wav"
-DEFAULT_DEVICE = "hw:2,0"  # RØDE NT-USB+
+DEFAULT_DEVICE = "default"
 
 def list_devices():
     """List available recording devices."""
@@ -25,8 +25,7 @@ def list_devices():
     print(result.stdout)
 
     print("\nDevice format: hw:CARD,DEVICE")
-    print("  - hw:0,0 = HDA Intel PCH (built-in)")
-    print("  - hw:2,0 = RØDE NT-USB+")
+    print("Use the card and device numbers listed above, or 'default'.")
 
 def generate_filename(output_dir: Path, prefix: str, format: str) -> Path:
     """Generate a timestamped filename."""
@@ -251,7 +250,7 @@ Examples:
         "--device",
         type=str,
         default=DEFAULT_DEVICE,
-        help=f"Audio device (default: {DEFAULT_DEVICE} = RØDE NT-USB+)"
+        help=f"Audio device (default: {DEFAULT_DEVICE})"
     )
     parser.add_argument(
         "--list-devices",

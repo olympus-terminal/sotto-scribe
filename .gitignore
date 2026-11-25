@@ -12,7 +12,10 @@ build/
 # Virtual environments
 venv/
 env/
+.venv/
 .env
+.env.*
+!.env.example
 
 # IDE
 .idea/
@@ -24,6 +27,20 @@ env/
 *.wav
 *.mp3
 *.flac
+*.ogg
+*.m4a
+recordings/
+
+# Transcripts and local runtime logs
+*.log
+*.log.*
+transcripts/
+
+# Credentials and private keys
+*.pem
+*.key
+credentials.json
+*service-account*.json
 
 # Model cache (large files)
 *.pt
@@ -35,3 +52,8 @@ Thumbs.db
 
 # Personal spelling list (private terms)
 vocabulary.local.txt
+
+# Local experiments and snapshots
+rough.py
+v1/
+v2/

@@ -16,9 +16,27 @@ except ImportError:
 
 class TrayStatus(Enum):
     IDLE = "idle"
+    LISTENING = "listening"
     RECORDING = "recording"
     PROCESSING = "processing"
+    FINISHING = "finishing"
+    PAUSED = "paused"
     ERROR = "error"
+
+
+if TRAY_AVAILABLE and pystray.Icon.__module__ == "pystray._xorg":
+    class _X11ControlIcon(pystray.Icon):
+        """Add a quit gesture to pystray's otherwise left-click-only X11 icon."""
+
+        def __init__(self, *args, on_right_click, **kwargs):
+            self._on_right_click = on_right_click
+            super().__init__(*args, **kwargs)
+
+        def _on_button_press(self, event):
+            if event.detail == 3:
+                self._on_right_click(self, None)
+            else:
+                super()._on_button_press(event)
 
 
 class TrayIcon:
@@ -44,8 +62,11 @@ class TrayIcon:
         # Colors
         self._colors = {
             TrayStatus.IDLE: "#666666",       # Gray
+            TrayStatus.LISTENING: "#3388ee",  # Blue, microphone open
             TrayStatus.RECORDING: "#ff4444",  # Red
             TrayStatus.PROCESSING: "#44ff44", # Green
+            TrayStatus.FINISHING: "#ddaa22",  # Amber, microphone closed
+            TrayStatus.PAUSED: "#666666",     # Gray, microphone closed
             TrayStatus.ERROR: "#ffaa00",      # Orange
         }
 
@@ -120,22 +141,28 @@ class TrayIcon:
             width=2,
         )
 
+        if status in (TrayStatus.PAUSED, TrayStatus.FINISHING):
+            draw.line([17, 16, 48, 49], fill=color, width=7)
+            draw.line([17, 16, 48, 49], fill="#ffffff", width=3)
+
         return image
 
     def _create_menu(self) -> pystray.Menu:
         """Create context menu."""
         if not pystray.Icon.HAS_MENU:
-            # The plain X11 backend (used when AppIndicator/GObject is not
-            # installed) shows no menu at all; a click only runs the default
-            # item. Make that click quit, so the icon is a working off switch.
+            if self.on_toggle:
+                return pystray.Menu(
+                    pystray.MenuItem(self._toggle_label, self._menu_toggle, default=True),
+                )
             return pystray.Menu(
                 pystray.MenuItem("Quit", self._menu_quit, default=True),
             )
         return pystray.Menu(
             pystray.MenuItem(
-                "Toggle Recording",
+                self._toggle_label,
                 self._menu_toggle,
                 default=True,
+                enabled=bool(self.on_toggle),
             ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
@@ -151,6 +178,10 @@ class TrayIcon:
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit", self._menu_quit),
         )
+
+    def _toggle_label(self, item):
+        return ("Resume dictation" if self._status in (TrayStatus.PAUSED, TrayStatus.FINISHING)
+                else "Pause dictation")
 
     def _menu_toggle(self, icon, item):
         """Handle toggle menu item."""
@@ -168,13 +199,24 @@ class TrayIcon:
         if not TRAY_AVAILABLE:
             return
 
-        self._title = ("Dictation - click to quit" if not pystray.Icon.HAS_MENU
-                       else "Voxtral Dictation")
-        self._icon = pystray.Icon(
+        icon_type = pystray.Icon
+        extra = {}
+        self._title = "Dictation"
+        if not pystray.Icon.HAS_MENU:
+            if self.on_toggle:
+                self._title = "Dictation - click to pause/resume"
+                if pystray.Icon.__module__ == "pystray._xorg":
+                    icon_type = _X11ControlIcon
+                    extra["on_right_click"] = self._menu_quit
+                    self._title += "; right-click to quit"
+            else:
+                self._title = "Dictation - click to quit"
+        self._icon = icon_type(
             name="voxtral-dictation",
             icon=self._create_icon_image(TrayStatus.IDLE),
             title=self._title,
             menu=self._create_menu(),
+            **extra,
         )
 
         self._thread = threading.Thread(target=self._icon.run, daemon=True)
@@ -195,6 +237,8 @@ class TrayIcon:
         if self._icon:
             self._icon.icon = self._create_icon_image(status, self._audio_level)
             self._icon.title = f"{self._title} ({status.value})"
+            if pystray.Icon.HAS_MENU:
+                self._icon.update_menu()
 
     def set_audio_level(self, level: float):
         """Update audio level indicator (0.0 to 1.0)."""
@@ -223,8 +267,11 @@ class ConsoleIndicator:
         self._status = status
         symbols = {
             TrayStatus.IDLE: "⚪",
+            TrayStatus.LISTENING: "🔵",
             TrayStatus.RECORDING: "🔴",
             TrayStatus.PROCESSING: "🟢",
+            TrayStatus.FINISHING: "🟡",
+            TrayStatus.PAUSED: "⏸",
             TrayStatus.ERROR: "🟠",
         }
         print(f"\r{symbols[status]} {status.value.title()}", end="", flush=True)
@@ -236,20 +283,25 @@ class ConsoleIndicator:
             print(f"\r🔴 Recording [{'█' * bars}{' ' * (20 - bars)}]", end="", flush=True)
 
 
-def create_indicator(use_tray: bool = True, on_quit: Optional[Callable[[], None]] = None):
+def create_indicator(
+    use_tray: bool = True,
+    on_quit: Optional[Callable[[], None]] = None,
+    on_toggle: Optional[Callable[[], None]] = None,
+):
     """
     Create appropriate status indicator.
 
     Args:
         use_tray: If True, try to use system tray. Falls back to console.
         on_quit: Called when the user picks "Quit" in the tray menu.
+        on_toggle: Called when the user clicks Pause/Resume.
 
     Returns:
         TrayIcon or ConsoleIndicator
     """
     if use_tray and TRAY_AVAILABLE:
         try:
-            return TrayIcon(on_quit=on_quit)
+            return TrayIcon(on_quit=on_quit, on_toggle=on_toggle)
         except Exception as e:
             print(f"Could not create tray icon: {e}")
 

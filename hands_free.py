@@ -10,12 +10,12 @@ Usage:
 """
 import asyncio
 import os
+import queue
 import signal
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Optional
-from collections import deque
 
 from config import get_config
 from audio_capture import AudioCapture
@@ -29,6 +29,8 @@ from homonym_fixer import HomonymFixer, RuleBasedFixer, create_fixer
 
 # After a quit request, force the process to end if shutdown has not finished by then
 SHUTDOWN_TIMEOUT_S = 5.0
+DEFAULT_TOGGLE_HOTKEY = "<ctrl>+<alt>+<space>"
+DEFAULT_QUIT_HOTKEY = "<ctrl>+<alt>+q"
 
 
 class HandsFreeDictation:
@@ -53,6 +55,9 @@ class HandsFreeDictation:
         homonym_llm: bool = True,
         device_name: Optional[str] = None,
         energy_vad: bool = False,
+        start_paused: bool = False,
+        toggle_hotkey: Optional[str] = DEFAULT_TOGGLE_HOTKEY,
+        quit_hotkey: str = DEFAULT_QUIT_HOTKEY,
     ):
         self.config = get_config()
 
@@ -103,7 +108,11 @@ class HandsFreeDictation:
         )
 
         # Status indicator
-        self.indicator = create_indicator(use_tray=use_tray, on_quit=self.request_stop)
+        self.indicator = create_indicator(
+            use_tray=use_tray,
+            on_quit=self.request_stop,
+            on_toggle=self.request_toggle,
+        )
 
         # Voice commands (optional)
         self.enable_commands = enable_commands
@@ -127,9 +136,14 @@ class HandsFreeDictation:
         self._is_running = False
         self._stop_requested = False
         self._audio_buffer = bytearray()
-        self._is_transcribing = False
         self._utterance_count = 0
-        self._paused = False
+        self._paused = start_paused
+        self._control_requests: queue.SimpleQueue = queue.SimpleQueue()
+        self._pending_transcriptions: set[Future] = set()
+        self._display_status = None
+        self._keyboard_listener = None
+        self._toggle_hotkey = toggle_hotkey
+        self._quit_hotkey = quit_hotkey
 
         # Set up VAD callbacks
         self.vad.set_callbacks(
@@ -160,34 +174,144 @@ class HandsFreeDictation:
         timer.daemon = True
         timer.start()
 
+    def request_toggle(self):
+        """Request pause/resume from the tray or keyboard thread."""
+        self._control_requests.put("toggle")
+
+    def _start_hotkeys(self):
+        if not self._toggle_hotkey:
+            return
+        try:
+            from pynput import keyboard
+
+            hotkeys = []
+
+            def on_press(key):
+                for hotkey in hotkeys:
+                    hotkey.press(self._keyboard_listener.canonical(key))
+
+            def on_release(key):
+                for hotkey in hotkeys:
+                    hotkey.release(self._keyboard_listener.canonical(key))
+
+            self._keyboard_listener = keyboard.Listener(
+                on_press=on_press, on_release=on_release,
+            )
+            bindings = [
+                (self._toggle_hotkey, self.request_toggle),
+                (self._quit_hotkey, lambda: self.request_stop("quit shortcut")),
+            ]
+            seen = set()
+            for combination, callback in bindings:
+                # Normalize configured keys just like incoming events. In this
+                # pynput version, for example, Key.space becomes a virtual key.
+                keys = frozenset(self._keyboard_listener.canonical(key)
+                                 for key in keyboard.HotKey.parse(combination))
+                if keys in seen:
+                    raise ValueError("toggle and quit shortcuts must be different")
+                seen.add(keys)
+                hotkeys.append(keyboard.HotKey(keys, callback))
+            self._keyboard_listener.start()
+            self._keyboard_listener.wait()
+            print(f"  Pause/resume: {self._toggle_hotkey}; quit: {self._quit_hotkey}")
+        except Exception as e:
+            if self._keyboard_listener:
+                self._keyboard_listener.stop()
+                self._keyboard_listener = None
+            print(f"  Keyboard shortcuts unavailable: {e}. Use the tray or Ctrl-C.")
+
+    def _refresh_status(self):
+        """Only the audio loop owns recording state and the tray status."""
+        self._pending_transcriptions = {
+            future for future in self._pending_transcriptions if not future.done()
+        }
+        if self._paused:
+            status = (TrayStatus.FINISHING if self._pending_transcriptions
+                      else TrayStatus.PAUSED)
+        elif self.vad.is_speaking:
+            status = TrayStatus.RECORDING
+        elif self._pending_transcriptions:
+            status = TrayStatus.PROCESSING
+        else:
+            status = TrayStatus.LISTENING
+        if status != self._display_status:
+            self.indicator.set_status(status)
+            self._display_status = status
+
+    def _process_audio_chunk(self, chunk: bytes):
+        if self.vad.process_chunk(chunk):
+            self._audio_buffer.extend(chunk)
+
+    def _pause(self):
+        if self._paused:
+            return
+        # Stop the stream first: no audio after this boundary can be captured.
+        self._paused = True
+        self.audio.stop()
+        for chunk in self.audio.drain_pending():
+            self._process_audio_chunk(chunk)
+        if self._audio_buffer:
+            self._on_speech_end(force=True)
+        self.vad.reset()
+        self.indicator.set_audio_level(0.0)
+        print("\nMicrophone paused; finishing any captured speech.", flush=True)
+
+    def _resume(self):
+        if not self._paused:
+            return
+        self._audio_buffer.clear()
+        self.vad.reset()
+        try:
+            # AudioCapture.start also discards any queued audio from before pause.
+            self.audio.start()
+        except Exception as e:
+            print(f"\nCould not resume microphone: {e}. Still paused; click to retry.", flush=True)
+            return
+        self._paused = False
+        print("\nDictation resumed.", flush=True)
+
+    def _handle_control_requests(self):
+        while not self._stop_requested:
+            try:
+                action = self._control_requests.get_nowait()
+            except queue.Empty:
+                break
+            if action == "pause":
+                self._pause()
+            elif action == "toggle":
+                if self._paused:
+                    self._resume()
+                else:
+                    self._pause()
+        self._refresh_status()
+
     def _on_speech_start(self):
         """Called when VAD detects speech start."""
         self._audio_buffer.clear()
         if hasattr(self.vad, "preroll"):
             self._audio_buffer.extend(self.vad.preroll())
-        self.indicator.set_status(TrayStatus.RECORDING)
         print("\n🎤 Listening...", end="", flush=True)
 
-    def _on_speech_end(self):
+    def _on_speech_end(self, force: bool = False):
         """Called when VAD detects speech end."""
         audio_bytes = len(self._audio_buffer)
-        audio_seconds = audio_bytes / 2 / 16000  # 16-bit mono at 16kHz
-
-        if audio_bytes < 8000:  # Less than 250ms at 16kHz
-            print(f" (too short: {audio_seconds:.1f}s)", flush=True)
-            self.indicator.set_status(TrayStatus.IDLE)
-            return
-
-        self._utterance_count += 1
+        audio_seconds = audio_bytes / 2 / self.config.audio.sample_rate
         audio_data = bytes(self._audio_buffer)
         self._audio_buffer.clear()
 
+        if not audio_bytes or (not force and audio_bytes < 8000):
+            print(f" (too short: {audio_seconds:.1f}s)", flush=True)
+            return
+
+        self._utterance_count += 1
+
         # Transcribe
-        self.indicator.set_status(TrayStatus.PROCESSING)
         print(f" ({audio_seconds:.1f}s) transcribing...", end="", flush=True)
 
         # Run transcription off the audio loop
-        self._worker.submit(self._transcribe_and_output, audio_data)
+        self._pending_transcriptions.add(
+            self._worker.submit(self._transcribe_and_output, audio_data)
+        )
 
     def _on_level(self, level: float, is_speech: bool):
         """Called with audio level updates."""
@@ -216,12 +340,17 @@ class HandsFreeDictation:
                         # Handle special mode commands
                         if command.action == CommandAction.STOP_LISTENING:
                             print(f" \"{text}\" -> [STOP LISTENING]")
-                            self._is_running = False
+                            self.request_stop("voice command")
                             return
 
                         if command.action == CommandAction.PAUSE:
                             print(f" \"{text}\" -> [PAUSED]")
-                            self._paused = True
+                            self._control_requests.put("pause")
+                            # Preserve words dictated alongside the pause command.
+                            if remaining_text:
+                                processed = self.processor.process(remaining_text)
+                                processed = self.command_processor.apply_formatting(processed)
+                                self.output.output(processed + " " if processed else processed)
                             return
 
                         if command.action == CommandAction.CAPS_ON:
@@ -239,30 +368,23 @@ class HandsFreeDictation:
                         if remaining_text:
                             processed = self.processor.process(remaining_text)
                             processed = self.command_processor.apply_formatting(processed)
-                            if processed and not processed[0].isupper():
-                                processed = " " + processed
-                            self.output.output(processed)
+                            self.output.output(processed + " " if processed else processed)
                             print(f" + \"{processed}\"")
 
-                        self.indicator.set_status(TrayStatus.IDLE)
                         return
 
                 # No command (or commands disabled) - just type the text
                 processed = self.processor.process(text)
 
-                # Add space before if not starting sentence
-                if processed and not processed[0].isupper():
-                    processed = " " + processed
-
                 print(f" \"{processed}\"")
-                self.output.output(processed)
+                # Space after, not before: utterances stay apart ("stuff. I thought", never
+                # "stuff.I thought") and a fresh prompt does not start with a space.
+                self.output.output(processed + " " if processed else processed)
             else:
                 print(" (no speech detected)")
 
         except Exception as e:
             print(f" error: {e}")
-
-        self.indicator.set_status(TrayStatus.IDLE)
 
     async def run(self):
         """Main loop - continuously listen and transcribe."""
@@ -270,12 +392,12 @@ class HandsFreeDictation:
 
         # Start components
         self.indicator.start()
-        self.indicator.set_status(TrayStatus.IDLE)
-        self.audio.start()
 
         print("=" * 50)
         print("  Hands-Free Dictation")
         print("  Speak naturally - text appears where you type")
+        print("  Tray: click to pause/resume; right-click for Quit")
+        self._start_hotkeys()
         if self.enable_commands:
             print("  Voice commands: ON (say 'kimmy <command>')")
         else:
@@ -285,7 +407,7 @@ class HandsFreeDictation:
             print(f"  Homonym correction: ON ({fixer_type})")
         print("=" * 50)
         print()
-        print("Calibrating ambient noise (1 second, stay quiet)...")
+        print("Starting paused." if self._paused else "Starting microphone...")
         print()
 
         # Stop on Ctrl-C, kill/pkill, and terminal window closed (SIGHUP)
@@ -296,17 +418,19 @@ class HandsFreeDictation:
             signal.signal(sig, signal_handler)
 
         try:
+            if not self._paused and not self._stop_requested:
+                self.audio.start()
+            self._refresh_status()
             while self._is_running:
-                chunk = self.audio.read_chunk()
-                if chunk:
-                    # Process through VAD
-                    is_speaking = self.vad.process_chunk(chunk)
-
-                    # Buffer audio while speaking
-                    if is_speaking:
-                        self._audio_buffer.extend(chunk)
-
-                await asyncio.sleep(0.001)
+                self._handle_control_requests()
+                if not self._is_running:
+                    break
+                if not self._paused:
+                    chunk = self.audio.read_chunk()
+                    if chunk:
+                        self._process_audio_chunk(chunk)
+                self._refresh_status()
+                await asyncio.sleep(0.05 if self._paused else 0.001)
 
         finally:
             self.cleanup()
@@ -314,6 +438,8 @@ class HandsFreeDictation:
     def cleanup(self):
         """Clean up resources."""
         self._worker.shutdown(wait=False, cancel_futures=True)
+        if self._keyboard_listener:
+            self._keyboard_listener.stop()
         for step in (self.audio.close, self.indicator.stop):
             try:
                 step()
@@ -332,7 +458,7 @@ def main():
         "--model", "-m",
         default="large-v3-turbo",
         choices=["tiny", "base", "small", "medium", "large-v3", "large-v3-turbo"],
-        help="Whisper model (default: large-v3-turbo; ~0.2 s per 8 s of speech on the RTX 4080 laptop GPU)"
+        help="Whisper model (default: large-v3-turbo)"
     )
     parser.add_argument(
         "--clipboard", "-c",
@@ -353,6 +479,22 @@ def main():
         "--commands",
         action="store_true",
         help="Enable voice commands (experimental, say 'kimmy <command>')"
+    )
+    parser.add_argument(
+        "--paused", action="store_true",
+        help="Load Whisper and show the tray, with the microphone initially paused",
+    )
+    parser.add_argument(
+        "--toggle-hotkey", default=DEFAULT_TOGGLE_HOTKEY,
+        help="Global pause/resume shortcut (default: Ctrl+Alt+Space)",
+    )
+    parser.add_argument(
+        "--quit-hotkey", default=DEFAULT_QUIT_HOTKEY,
+        help="Global quit shortcut (default: Ctrl+Alt+Q)",
+    )
+    parser.add_argument(
+        "--no-hotkeys", action="store_true",
+        help="Disable global keyboard shortcuts",
     )
     parser.add_argument(
         "--test-vad",
@@ -417,6 +559,9 @@ def main():
         homonym_llm=not args.homonym_rules,
         device_name=args.device,
         energy_vad=args.energy_vad,
+        start_paused=args.paused,
+        toggle_hotkey=None if args.no_hotkeys else args.toggle_hotkey,
+        quit_hotkey=args.quit_hotkey,
     )
 
     asyncio.run(app.run())

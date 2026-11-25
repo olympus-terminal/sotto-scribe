@@ -21,6 +21,7 @@ try:
 except ImportError:
     RESAMPLE_AVAILABLE = False
 
+
 class AudioCapture:
     """
     Captures audio from microphone and yields PCM chunks for streaming.
@@ -171,12 +172,8 @@ class AudioCapture:
         if self._is_recording:
             return
 
-        # Clear queue
-        while not self._audio_queue.empty():
-            try:
-                self._audio_queue.get_nowait()
-            except queue.Empty:
-                break
+        # A resumed stream must never replay audio from its previous session.
+        self.drain_pending()
 
         # Determine device index
         device_index = self._device_index
@@ -238,6 +235,15 @@ class AudioCapture:
             print(f"Error reading audio: {e}")
             return None
 
+    def drain_pending(self) -> list[bytes]:
+        """Take queued chunks without waiting, including after capture stops."""
+        chunks = []
+        while True:
+            try:
+                chunks.append(self._audio_queue.get_nowait())
+            except queue.Empty:
+                return chunks
+
     async def iter_chunks(self) -> AsyncIterator[bytes]:
         """
         Async iterator that yields audio chunks.
@@ -264,6 +270,7 @@ class AudioCapture:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.close()
+
 
 def test_microphone(duration_seconds: float = 3.0, device_name: Optional[str] = None):
     """
@@ -316,6 +323,6 @@ def test_microphone(duration_seconds: float = 3.0, device_name: Optional[str] = 
     capture.close()
     print("Test complete!")
 
+
 if __name__ == "__main__":
-    # Test with Rode NT-USB+
-    test_microphone(duration_seconds=3.0, device_name="RØDE NT-USB+")
+    test_microphone(duration_seconds=3.0)

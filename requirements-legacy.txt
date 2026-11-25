@@ -1,0 +1,4 @@
+# Optional alternative terminal/window scripts
+-r requirements.txt
+silero-vad>=5.0
+pyaudio>=0.2.13
