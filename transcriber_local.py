@@ -5,6 +5,7 @@ Provides offline speech-to-text without API dependency.
 import asyncio
 import io
 import os
+import re
 import wave
 import tempfile
 from typing import AsyncIterator, Optional, Callable
@@ -37,6 +38,26 @@ def _vocabulary_prompt() -> Optional[str]:
     else:
         return None
     return ("Glossary: " + ", ".join(terms) + ".") if terms else None
+
+
+def _words(text: str) -> list[str]:
+    """Lowercase letter/digit runs: "CLAUDE.md, repo." -> ["claude", "md", "repo"]."""
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def is_prompt_echo(text: str, prompt: Optional[str]) -> bool:
+    """True when every word of text comes from the glossary prompt.
+
+    On noise (coughs, clicks, breathing) Whisper often writes back pieces of
+    its initial_prompt ("CLAUDE.md", "repo.md", "CLAUDE.md CLAUDE.md") with
+    high confidence, so the no_speech_prob/avg_logprob filter misses it.
+    Real dictation almost always has at least one word outside the glossary.
+    Cost: an utterance that is only glossary words ("git commit") is dropped too.
+    """
+    if not prompt:
+        return False
+    words = _words(text)
+    return bool(words) and set(words) <= set(_words(prompt))
 
 
 @dataclass
@@ -132,6 +153,7 @@ class LocalTranscriber:
             f.write(wav_buffer.read())
             temp_path = f.name
 
+        prompt = _vocabulary_prompt()
         try:
             segments, info = model.transcribe(
                 temp_path,
@@ -142,7 +164,7 @@ class LocalTranscriber:
                     min_silence_duration_ms=500,
                     speech_pad_ms=200,
                 ),
-                initial_prompt=_vocabulary_prompt(),
+                initial_prompt=prompt,
                 condition_on_previous_text=False,
             )
 
@@ -152,6 +174,9 @@ class LocalTranscriber:
             for segment in segments:
                 if segment.no_speech_prob > 0.6 and segment.avg_logprob < -1.0:
                     print(f" [dropped as noise: {segment.text.strip()!r}]", end="")
+                    continue
+                if is_prompt_echo(segment.text, prompt):
+                    print(f" [dropped as glossary echo: {segment.text.strip()!r}]", end="")
                     continue
                 text_parts.append(segment.text.strip())
 
