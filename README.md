@@ -213,6 +213,37 @@ These scripts use PyAudio and have their own command-line options; run them
 with `--help`. The tray pause/resume controls described above belong to
 `hands_free.py` / `dictate-handsfree.sh`.
 
+## Which Windows Receive Text
+
+By default the tool types only into terminal windows (including agent TUIs).
+In any other window the text is printed in the dictation console and not typed,
+which keeps stray recognitions such as "Thank you." out of browsers and editors.
+Media players (`mpv`, `vlc`, ...) are never typed into, because every letter is a
+shortcut there.
+
+**Browser exception.** A browser window receives text only when the active tab's
+title contains a chosen word. The defaults are the `brave-browser` window class and
+the word `gemini`, so a tab titled "... - Google Gemini - Brave" receives text and
+every other tab does not. Click into the page's text box first; the text goes to
+whatever has keyboard focus.
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `DICTATION_TYPE_ONLY_CLASSES` | common terminal emulators | X11 `WM_CLASS` values that receive text; `""` allows every window |
+| `DICTATION_NO_TYPE_CLASSES` | `mpv,vlc,celluloid,smplayer,totem` | Classes that never receive text |
+| `DICTATION_BROWSER_CLASSES` | `brave-browser` | Browser classes eligible for the title exception |
+| `DICTATION_BROWSER_TITLE_WORDS` | `gemini` | Title words that unlock a browser window, comma-separated; `""` turns the exception off |
+
+For example, `DICTATION_BROWSER_CLASSES="brave-browser,firefox" DICTATION_BROWSER_TITLE_WORDS="gemini,chatgpt" speak`.
+Find a window's class with `xprop WM_CLASS` and click the window.
+
+**Typing log.** Each speech and typing event is appended to
+`~/.cache/dictation/typing_YYYYMMDD.log` with the focused window's class and title,
+whether the window was blocked, and the typing result. It records the length of the
+text, not the text. Use it to see why dictation did not type: `blocked='<class>'`
+means the window rule stopped it, `typed_ok` means keystrokes were sent, and no
+`transcript` line after `speech_start` means nothing was recognized.
+
 ## Configuration and Privacy
 
 The launcher uses the system's default microphone. Select another with
@@ -252,6 +283,12 @@ device_name: Optional[str] = "Your Mic Name"
 Run with `--test-vad` to verify your mic is detected and VAD is working before doing full dictation.
 
 ## Troubleshooting
+
+**A web page's own microphone button does nothing while dictation runs:**
+Dictation opens the microphone's ALSA hardware device directly, so the audio server
+cannot hand the same microphone to a browser (its capture stream stays in the `init`
+state). Dictate into the page with this tool instead, or stop dictation before using
+the page's button. Check who holds the device with `fuser -v /dev/snd/pcmC*D0c`.
 
 **Stopping dictation / it keeps listening:**
 Clicking the tray now pauses or resumes. To end the process, right-click the X11
