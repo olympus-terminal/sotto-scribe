@@ -20,7 +20,7 @@ from typing import Optional
 from config import get_config
 from audio_capture import AudioCapture
 from transcriber_local import create_local_transcriber, LocalTranscriber
-from text_output import TextOutput, TextProcessor, OutputMode
+from text_output import TextOutput, TextProcessor, OutputMode, _typing_log
 from tray_icon import create_indicator, TrayStatus
 from vad import VoiceActivityDetector, SileroVAD, VADState
 from voice_commands import VoiceCommandProcessor, CommandExecutor, CommandAction
@@ -290,6 +290,7 @@ class HandsFreeDictation:
         self._audio_buffer.clear()
         if hasattr(self.vad, "preroll"):
             self._audio_buffer.extend(self.vad.preroll())
+        _typing_log(event="speech_start")
         print("\n🎤 Listening...", end="", flush=True)
 
     def _on_speech_end(self, force: bool = False):
@@ -321,6 +322,7 @@ class HandsFreeDictation:
         """Transcribe audio and output the text."""
         try:
             text = self.transcriber.transcribe_audio(audio_data)
+            _typing_log(event="transcript", chars=len(text or ""))
 
             if text and text.strip():
                 text = text.strip()
@@ -381,9 +383,11 @@ class HandsFreeDictation:
                 # "stuff.I thought") and a fresh prompt does not start with a space.
                 self.output.output(processed + " " if processed else processed)
             else:
+                _typing_log(event="no_speech_detected")
                 print(" (no speech detected)")
 
         except Exception as e:
+            _typing_log(event="error", err=repr(e))
             print(f" error: {e}")
 
     async def run(self):

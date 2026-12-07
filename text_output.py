@@ -5,6 +5,7 @@ Handles typing text into active window (xdotool) and clipboard operations.
 import os
 import subprocess
 import shutil
+import time
 from typing import Optional
 from enum import Enum
 
@@ -31,6 +32,22 @@ TYPE_ONLY_CLASSES = {
     ).split(",")
     if c.strip()
 }
+
+# Narrow exception to TYPE_ONLY_CLASSES (user, 2026-12-07: wants to dictate into Gemini in the
+# browser): a browser window is typed into only when its title contains one of these words
+# (the title is the active tab's, e.g. "Microalgae in Space - Google Gemini - Brave"). Every
+# other browser tab stays blocked. Override with DICTATION_BROWSER_CLASSES /
+# DICTATION_BROWSER_TITLE_WORDS ("" disables the exception).
+BROWSER_CLASSES = {
+    c.strip().lower()
+    for c in os.environ.get("DICTATION_BROWSER_CLASSES", "brave-browser").split(",")
+    if c.strip()
+}
+BROWSER_TITLE_WORDS = [
+    w.strip().lower()
+    for w in os.environ.get("DICTATION_BROWSER_TITLE_WORDS", "gemini").split(",")
+    if w.strip()
+]
 
 
 # Plain-text output keeps letters, digits, spaces and . , ? plus spaced dashes.
@@ -125,6 +142,22 @@ def _first_layout_keys() -> dict:
     return keys
 
 
+def _typing_log(**fields) -> None:
+    """Append one line per event to ~/.cache/dictation/typing_YYYYMMDD.log (never raises).
+
+    Added 2026-12-07 to debug dictation into the browser: window class and title, whether the
+    gate blocked it, the xdotool result. Logs text LENGTH, not the text.
+    """
+    try:
+        d = os.path.expanduser("~/.cache/dictation")
+        os.makedirs(d, exist_ok=True)
+        line = time.strftime("%H:%M:%S ") + " ".join(f"{k}={v!r}" for k, v in fields.items())
+        with open(os.path.join(d, time.strftime("typing_%Y%m%d.log")), "a") as fh:
+            fh.write(line + "\n")
+    except Exception:
+        pass
+
+
 class OutputMode(Enum):
     TYPE = "type"           # Type directly into active window
     CLIPBOARD = "clipboard" # Copy to clipboard only
@@ -173,6 +206,16 @@ class TextOutput:
         except Exception:
             return ""
 
+    def _focused_title(self) -> str:
+        """Title of the focused window, lowercase ('' if unknown)."""
+        try:
+            return subprocess.run(
+                ["xdotool", "getactivewindow", "getwindowname"],
+                capture_output=True, text=True, timeout=2,
+            ).stdout.strip().lower()
+        except Exception:
+            return ""
+
     def _blocked_window(self) -> str:
         """Return the focused window's class if keystrokes must not go there."""
         if not (self._xdotool and (NO_TYPE_CLASSES or TYPE_ONLY_CLASSES)):
@@ -182,6 +225,10 @@ class TextOutput:
         if NO_TYPE_CLASSES.intersection(names):
             return cls or "unknown window"
         if TYPE_ONLY_CLASSES and not TYPE_ONLY_CLASSES.intersection(names):
+            if BROWSER_CLASSES.intersection(names) and BROWSER_TITLE_WORDS:
+                title = self._focused_title()
+                if any(w in title for w in BROWSER_TITLE_WORDS):
+                    return ""
             return cls or "unknown window"
         return ""
 
@@ -198,6 +245,8 @@ class TextOutput:
             return True
 
         blocked = self._blocked_window()
+        _typing_log(event="type_text", cls=self._focused_class(), title=self._focused_title(),
+                    blocked=blocked, chars=len(text))
         if blocked:
             print(f" [focused window is {blocked}, not a terminal: not typed]", end="")
             return True
@@ -219,9 +268,11 @@ class TextOutput:
             cmd.extend(tokens if all(tokens) else [text])
 
             subprocess.run(cmd, check=True, timeout=max(10, len(text) * 0.1))
+            _typing_log(event="typed_ok", chars=len(text))
             return True
         except subprocess.TimeoutExpired:
             print("xdotool timed out")
+            _typing_log(event="xdotool_timeout")
             return False
         except subprocess.CalledProcessError as e:
             print(f"xdotool error: {e}")
